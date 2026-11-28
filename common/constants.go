@@ -171,8 +171,15 @@ var GeminiSafetySetting string
 var CohereSafetySetting string
 
 const (
-	RequestIdKey         = "X-Oneapi-Request-Id"
-	UpstreamRequestIdKey = "X-Upstream-Request-Id"
+	RequestIdKey               = "X-Oneapi-Request-Id"
+	UpstreamRequestIdKey       = "X-Upstream-Request-Id"
+	TraceIdKey                 = "trace_id"
+	GatewayPreUpstreamMsKey    = "gateway_pre_upstream_ms"
+	GatewayRetryMsKey          = "gateway_retry_ms"
+	UpstreamAttemptsKey        = "upstream_attempts"
+	FirstUpstreamStartKey      = "first_upstream_start_time"
+	UpstreamHeaderLatencyMsKey = "upstream_header_latency_ms"
+	UpstreamStatusCodeKey      = "upstream_status_code"
 )
 
 const (

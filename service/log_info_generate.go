@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -79,6 +80,33 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	other["model_price"] = modelPrice
 	other["user_group_ratio"] = userGroupRatio
 	other["frt"] = float64(relayInfo.FirstResponseTime.UnixMilli() - relayInfo.StartTime.UnixMilli())
+	if !relayInfo.StartTime.IsZero() {
+		useTimeMs := float64(time.Since(relayInfo.StartTime).Microseconds()) / 1000.0
+		if useTimeMs < 0 {
+			useTimeMs = 0
+		}
+		other["use_time_ms"] = useTimeMs
+	}
+	if ctx != nil {
+		if traceID := ctx.GetString(common.TraceIdKey); traceID != "" {
+			other["trace_id"] = traceID
+		}
+		if v, exists := ctx.Get(common.GatewayPreUpstreamMsKey); exists && v != nil {
+			other["gw_pre_ms"] = v
+		}
+		if v, exists := ctx.Get(common.GatewayRetryMsKey); exists && v != nil {
+			other["gw_retry_ms"] = v
+		}
+		if attempts := ctx.GetInt(common.UpstreamAttemptsKey); attempts > 0 {
+			other["upstream_attempts"] = attempts
+		}
+		if v, exists := ctx.Get(common.UpstreamHeaderLatencyMsKey); exists && v != nil {
+			other["up_ttfb_ms"] = v
+		}
+		if status := ctx.GetInt(common.UpstreamStatusCodeKey); status > 0 {
+			other["upstream_status"] = status
+		}
+	}
 	if relayInfo.ReasoningEffort != "" {
 		other["reasoning_effort"] = relayInfo.ReasoningEffort
 	}

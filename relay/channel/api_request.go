@@ -475,6 +475,27 @@ func DoRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	return doRequest(c, req, info)
 }
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	attempt := 1
+	if c != nil {
+		attempt = c.GetInt(common2.UpstreamAttemptsKey) + 1
+		// Reset per-attempt observability keys via c.Set (mutex-safe) before any
+		// streaming ping goroutine starts so retries never race or leak stale facts.
+		// Preserve initial gw_pre_ms and first_upstream_start_time across retries so
+		// prior failed attempts are attributed to gw_retry_ms rather than gw_pre_ms.
+		c.Set(common2.UpstreamAttemptsKey, attempt)
+		c.Set(common2.UpstreamRequestIdKey, "")
+		c.Set(common2.UpstreamStatusCodeKey, 0)
+		c.Set(common2.UpstreamHeaderLatencyMsKey, nil)
+		c.Set(common2.GatewayRetryMsKey, nil)
+		if attempt == 1 {
+			c.Set(common2.GatewayPreUpstreamMsKey, nil)
+			c.Set(common2.FirstUpstreamStartKey, nil)
+		}
+		if c.Writer != nil && !c.Writer.Written() {
+			c.Writer.Header().Del("Server-Timing")
+		}
+	}
+
 	var client *http.Client
 	var err error
 	if info.ChannelSetting.Proxy != "" {
@@ -486,8 +507,74 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		client = service.GetHttpClient()
 	}
 
+	upstreamStart := time.Now()
+	var gwPreMs float64
+	hasGwPre := false
+	var gwRetryMs float64
+	hasGwRetry := false
+	if attempt == 1 {
+		if c != nil {
+			c.Set(common2.FirstUpstreamStartKey, upstreamStart)
+		}
+		if info != nil && !info.StartTime.IsZero() {
+			gwPreMs = float64(upstreamStart.Sub(info.StartTime).Microseconds()) / 1000.0
+			if gwPreMs < 0 {
+				gwPreMs = 0
+			}
+			hasGwPre = true
+			if c != nil {
+				c.Set(common2.GatewayPreUpstreamMsKey, gwPreMs)
+			}
+		}
+	} else {
+		hasFirstStart := false
+		if c != nil {
+			if v, ok := c.Get(common2.GatewayPreUpstreamMsKey); ok {
+				if prevGwPre, ok := v.(float64); ok {
+					gwPreMs = prevGwPre
+					hasGwPre = true
+				}
+			}
+			if v, ok := c.Get(common2.FirstUpstreamStartKey); ok {
+				if firstStart, ok := v.(time.Time); ok && !firstStart.IsZero() {
+					hasFirstStart = true
+					gwRetryMs = float64(upstreamStart.Sub(firstStart).Microseconds()) / 1000.0
+					if gwRetryMs < 0 {
+						gwRetryMs = 0
+					}
+					hasGwRetry = true
+					c.Set(common2.GatewayRetryMsKey, gwRetryMs)
+				}
+			}
+			if !hasFirstStart {
+				c.Set(common2.FirstUpstreamStartKey, upstreamStart)
+			}
+		}
+		if !hasGwPre && info != nil && !info.StartTime.IsZero() {
+			gwPreMs = float64(upstreamStart.Sub(info.StartTime).Microseconds()) / 1000.0
+			if gwPreMs < 0 {
+				gwPreMs = 0
+			}
+			hasGwPre = true
+			if c != nil {
+				c.Set(common2.GatewayPreUpstreamMsKey, gwPreMs)
+			}
+		}
+	}
+
 	var stopPinger context.CancelFunc
 	var pingerDone <-chan struct{}
+	var stopPingerOnce sync.Once
+	stopAndWaitPinger := func(reason string) {
+		if stopPinger == nil {
+			return
+		}
+		stopPingerOnce.Do(func() {
+			stopPinger()
+			<-pingerDone
+			logger.LogDebug(c, reason)
+		})
+	}
 	if info.IsStream {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
@@ -496,17 +583,32 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 			stopPinger, pingerDone = startPingKeepAlive(c, pingInterval)
 			// 使用defer确保在任何情况下都能停止ping goroutine
-			defer func() {
-				if stopPinger != nil {
-					stopPinger()
-					<-pingerDone
-					logger.LogDebug(c, "SSE ping goroutine stopped by defer")
-				}
-			}()
+			defer stopAndWaitPinger("SSE ping goroutine stopped by defer")
 		}
 	}
 
 	resp, err := client.Do(req)
+	upTtfbMs := float64(time.Since(upstreamStart).Microseconds()) / 1000.0
+	if upTtfbMs < 0 {
+		upTtfbMs = 0
+	}
+	// Idempotently stop and wait for the ping keepalive goroutine before
+	// reading c.Writer.Written() or mutating c.Writer.Header().
+	stopAndWaitPinger("SSE ping goroutine stopped after upstream response")
+	if c != nil {
+		c.Set(common2.UpstreamHeaderLatencyMsKey, upTtfbMs)
+		if c.Writer != nil && !c.Writer.Written() {
+			parts := make([]string, 0, 3)
+			if hasGwPre {
+				parts = append(parts, fmt.Sprintf("gw_pre;dur=%.1f", gwPreMs))
+			}
+			if hasGwRetry {
+				parts = append(parts, fmt.Sprintf("gw_retry;dur=%.1f", gwRetryMs))
+			}
+			parts = append(parts, fmt.Sprintf("up_ttfb;dur=%.1f", upTtfbMs))
+			c.Writer.Header().Set("Server-Timing", strings.Join(parts, ", "))
+		}
+	}
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
@@ -515,12 +617,22 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		return nil, errors.New("resp is nil")
 	}
 
-	if upID := resp.Header.Get(common2.RequestIdKey); upID != "" {
-		c.Set(common2.UpstreamRequestIdKey, upID)
+	if info != nil && !info.IsStream && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		info.SetFirstResponseTime()
+	}
+	if c != nil {
+		c.Set(common2.UpstreamStatusCodeKey, resp.StatusCode)
+		if upID := service.ExtractUpstreamRequestID(resp.Header); upID != "" {
+			c.Set(common2.UpstreamRequestIdKey, upID)
+		}
 	}
 
-	_ = req.Body.Close()
-	_ = c.Request.Body.Close()
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if c != nil && c.Request != nil && c.Request.Body != nil {
+		_ = c.Request.Body.Close()
+	}
 	return resp, nil
 }
 

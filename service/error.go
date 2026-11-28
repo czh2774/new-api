@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/types"
+	"github.com/gin-gonic/gin"
 )
 
 func MidjourneyErrorWrapper(code int, desc string) *dto.MidjourneyResponse {
@@ -84,6 +85,18 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 }
 
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	return relayErrorHandler(ctx, nil, resp, showBodyWhenFail)
+}
+
+func RelayErrorHandlerWithGin(c *gin.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	return relayErrorHandler(ctx, c, resp, showBodyWhenFail)
+}
+
+func relayErrorHandler(ctx context.Context, c *gin.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
 	responseBody, err := io.ReadAll(resp.Body)
@@ -91,6 +104,24 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 	CloseResponseBodyGracefully(resp)
+	if c != nil && c.GetString(common.UpstreamRequestIdKey) == "" && len(responseBody) > 0 {
+		var errMeta struct {
+			RequestID string `json:"request_id"`
+			ID        string `json:"id"`
+			Error     *struct {
+				RequestID string `json:"request_id"`
+				ID        string `json:"id"`
+			} `json:"error"`
+		}
+		if common.Unmarshal(responseBody, &errMeta) == nil {
+			CaptureUpstreamRequestID(c, errMeta.RequestID)
+			CaptureUpstreamRequestID(c, errMeta.ID)
+			if errMeta.Error != nil {
+				CaptureUpstreamRequestID(c, errMeta.Error.RequestID)
+				CaptureUpstreamRequestID(c, errMeta.Error.ID)
+			}
+		}
+	}
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)

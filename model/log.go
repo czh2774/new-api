@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/types"
 
@@ -279,13 +280,65 @@ func RecordTopupLog(userId int, content string, callerIp string, paymentMethod s
 	}
 }
 
+func mergeErrorLogObservability(c *gin.Context, other map[string]interface{}) map[string]interface{} {
+	if c == nil {
+		return other
+	}
+	traceID := c.GetString(common.TraceIdKey)
+	gwPre, hasGwPre := c.Get(common.GatewayPreUpstreamMsKey)
+	hasGwPre = hasGwPre && gwPre != nil
+	gwRetry, hasGwRetry := c.Get(common.GatewayRetryMsKey)
+	hasGwRetry = hasGwRetry && gwRetry != nil
+	attempts := c.GetInt(common.UpstreamAttemptsKey)
+	hasAttempts := attempts > 0
+	upTtfb, hasUpTtfb := c.Get(common.UpstreamHeaderLatencyMsKey)
+	hasUpTtfb = hasUpTtfb && upTtfb != nil
+	upStatus := c.GetInt(common.UpstreamStatusCodeKey)
+	hasUpStatus := upStatus > 0
+	startTime := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	hasUseTimeMs := !startTime.IsZero()
+	if traceID == "" && !hasGwPre && !hasGwRetry && !hasAttempts && !hasUpTtfb && !hasUpStatus && !hasUseTimeMs {
+		return other
+	}
+	merged := make(map[string]interface{}, len(other)+7)
+	for k, v := range other {
+		merged[k] = v
+	}
+	if traceID != "" {
+		merged["trace_id"] = traceID
+	}
+	if hasUseTimeMs {
+		useTimeMs := float64(time.Since(startTime).Microseconds()) / 1000.0
+		if useTimeMs < 0 {
+			useTimeMs = 0
+		}
+		merged["use_time_ms"] = useTimeMs
+	}
+	if hasGwPre {
+		merged["gw_pre_ms"] = gwPre
+	}
+	if hasGwRetry {
+		merged["gw_retry_ms"] = gwRetry
+	}
+	if hasAttempts {
+		merged["upstream_attempts"] = attempts
+	}
+	if hasUpTtfb {
+		merged["up_ttfb_ms"] = upTtfb
+	}
+	if hasUpStatus {
+		merged["upstream_status"] = upStatus
+	}
+	return merged
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other map[string]interface{}) {
 	logger.LogInfo(c, fmt.Sprintf("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
-	otherStr := common.MapToJsonStr(other)
+	otherStr := common.MapToJsonStr(mergeErrorLogObservability(c, other))
 	// 判断是否需要记录 IP
 	needRecordIp := false
 	if settingMap, err := GetUserSetting(userId, false); err == nil {

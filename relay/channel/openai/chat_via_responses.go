@@ -36,6 +36,7 @@ func OaiResponsesToChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	if err := common.Unmarshal(body, &responsesResp); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	service.CaptureUpstreamRequestID(c, responsesResp.ID)
 
 	if oaiError := responsesResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
@@ -108,6 +109,9 @@ func OaiResponsesToChatBufferedStreamHandler(c *gin.Context, info *relaycommon.R
 			logger.LogError(c, "failed to unmarshal buffered responses stream event: "+err.Error())
 			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 			break
+		}
+		if streamResp.Response != nil && streamResp.Response.ID != "" {
+			service.CaptureUpstreamRequestID(c, streamResp.Response.ID)
 		}
 		accumulator.ProcessEvent(&streamResp)
 		switch streamResp.Type {
@@ -278,6 +282,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			logger.LogError(c, "failed to unmarshal responses stream event: "+err.Error())
 			sr.Error(err)
 			return
+		}
+		if streamResp.Response != nil && streamResp.Response.ID != "" {
+			service.CaptureUpstreamRequestID(c, streamResp.Response.ID)
 		}
 
 		if streamResp.Type == "response.error" || streamResp.Type == "response.failed" {

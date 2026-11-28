@@ -111,6 +111,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 
 	model := info.UpstreamModelName
 	var responseId string
+	var firstChunkId string
 	var createAt int64 = 0
 	var systemFingerprint string
 	var containStreamUsage bool
@@ -139,6 +140,16 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 
 			lastStreamData = data
+			if firstChunkId == "" {
+				var chunkMeta struct {
+					Id string `json:"id"`
+				}
+				if err := common.UnmarshalJsonStr(data, &chunkMeta); err == nil {
+					if sanitized := service.SanitizeUpstreamRequestID(chunkMeta.Id); sanitized != "" {
+						firstChunkId = sanitized
+					}
+				}
+			}
 			collectStreamFunctionCallNames(data, seenStreamToolCalls, &streamFunctionCallNames)
 			if err := processTokenData(info.RelayMode, data, &responseTextBuilder, &toolCount); err != nil {
 				logger.LogError(c, "error processing stream token data: "+err.Error())
@@ -170,6 +181,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 		&containStreamUsage, info, &shouldSendLastResp); err != nil {
 		logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+	}
+	service.CaptureUpstreamRequestID(c, responseId)
+	if firstChunkId != "" {
+		service.CaptureUpstreamRequestID(c, firstChunkId)
 	}
 
 	if info.RelayFormat == types.RelayFormatOpenAI {
@@ -248,6 +263,7 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	service.CaptureUpstreamRequestID(c, simpleResponse.Id)
 
 	if oaiError := simpleResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
