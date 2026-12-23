@@ -118,6 +118,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var responseTextBuilder strings.Builder
 	var toolCount int
 	var usage = &dto.Usage{}
+	isolated := info.OriginModelName == common.IsolatedRoute().Alias
 	var lastStreamData string
 	var secondLastStreamData string // 存储倒数第二个stream data，用于音频模型
 	seenStreamToolCalls := make(map[string]struct{})
@@ -129,6 +130,9 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
 			if err := HandleStreamFormat(c, info, lastStreamData, info.ChannelSetting.ForceFormat, info.ChannelSetting.ThinkingToContent); err != nil {
+				if isolated {
+					err = fmt.Errorf("invalid isolated stream format")
+				}
 				common.SysLog("error handling stream format: " + err.Error())
 				sr.Error(err)
 			}
@@ -140,7 +144,7 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 			}
 
 			lastStreamData = data
-			if firstChunkId == "" {
+			if !isolated && firstChunkId == "" {
 				var chunkMeta struct {
 					Id string `json:"id"`
 				}
@@ -150,10 +154,12 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 					}
 				}
 			}
-			collectStreamFunctionCallNames(data, seenStreamToolCalls, &streamFunctionCallNames)
+			if !isolated {
+				collectStreamFunctionCallNames(data, seenStreamToolCalls, &streamFunctionCallNames)
+			}
 			if err := processTokenData(info.RelayMode, data, &responseTextBuilder, &toolCount); err != nil {
-				logger.LogError(c, "error processing stream token data: "+err.Error())
-				sr.Error(err)
+				logger.LogError(c, "invalid stream token data")
+				sr.Error(fmt.Errorf("invalid stream token data"))
 			}
 		}
 	})
@@ -180,9 +186,14 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	shouldSendLastResp := true
 	if err := handleLastResponse(lastStreamData, &responseId, &createAt, &systemFingerprint, &model, &usage,
 		&containStreamUsage, info, &shouldSendLastResp); err != nil {
-		logger.LogError(c, fmt.Sprintf("error handling last response: %s, lastStreamData: [%s]", err.Error(), lastStreamData))
+		logger.LogError(c, "invalid final stream event")
+		if isolated {
+			return nil, types.NewOpenAIError(fmt.Errorf("invalid isolated stream"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 	}
-	service.CaptureUpstreamRequestID(c, responseId)
+	if !isolated {
+		service.CaptureUpstreamRequestID(c, responseId)
+	}
 	if firstChunkId != "" {
 		service.CaptureUpstreamRequestID(c, firstChunkId)
 	}

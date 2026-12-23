@@ -76,6 +76,23 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+// Only expose the runtime isolated override and global baseline, never the option map.
+func GetIsolatedRetryOptions(c *gin.Context) {
+	budget := operation_setting.IsolatedRetrySnapshot()
+	scoped := map[string]any{}
+	if budget.Explicit {
+		scoped[common.IsolatedRoute().Alias] = budget.AdditionalAttempts
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success":      true,
+		"capabilities": gin.H{"chat_completion_model_retry": 1},
+		"data": []model.Option{
+			{Key: "RetryTimes", Value: strconv.Itoa(budget.GroupSwitchThreshold)},
+			{Key: operation_setting.ChatCompletionModelRetryOptionKey, Value: common.MapToJsonStr(scoped)},
+		},
+	})
+}
+
 func GetOptions(c *gin.Context) {
 	var options []*model.Option
 	optionValues := make(map[string]string)

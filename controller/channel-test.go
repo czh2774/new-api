@@ -72,7 +72,37 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 	return rootUser.Id, nil
 }
 
+// Channel tests invoke adaptors directly, outside token and retry admission.
+// Exclude the dedicated route even when a caller supplies a different test model.
+func isIsolatedProbe(channel *model.Channel, requested string) bool {
+	policy := common.IsolatedRoute()
+	isolated := func(name string) bool {
+		name = strings.TrimSuffix(strings.TrimSpace(name), ratio_setting.CompactModelSuffix)
+		return name == policy.Alias || name == policy.Upstream
+	}
+	if strings.TrimSpace(channel.Name) == policy.Channel || lo.Contains(channel.GetGroups(), policy.Group) ||
+		isolated(requested) || (channel.TestModel != nil && isolated(*channel.TestModel)) ||
+		lo.SomeBy(channel.GetModels(), isolated) {
+		return true
+	}
+	// Check exact mapping entries, including intermediate aliases, without logging the map.
+	if raw := channel.GetModelMapping(); raw != "" && raw != "{}" {
+		var mapping map[string]string
+		if json.Unmarshal([]byte(raw), &mapping) == nil {
+			for from, to := range mapping {
+				if isolated(from) || isolated(to) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	if isIsolatedProbe(channel, testModel) {
+		return testResult{localErr: errors.New("isolated channel tests are disabled")}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -919,7 +949,7 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 		if report != nil {
 			report(index, total) // channels completed before this one
 		}
-		if channel.Status == common.ChannelStatusManuallyDisabled {
+		if channel.Status == common.ChannelStatusManuallyDisabled || isIsolatedProbe(channel, "") {
 			continue
 		}
 		isChannelEnabled := channel.Status == common.ChannelStatusEnabled
@@ -1018,7 +1048,7 @@ func runChannelTestTask(ctx context.Context, mode string, notify bool, report fu
 func selectChannelsForAutomaticTest(channels []*model.Channel, mode string) []*model.Channel {
 	selected := make([]*model.Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status == common.ChannelStatusManuallyDisabled {
+		if channel.Status == common.ChannelStatusManuallyDisabled || isIsolatedProbe(channel, "") {
 			continue
 		}
 		if mode == operation_setting.ChannelTestModePassiveRecovery && channel.Status != common.ChannelStatusAutoDisabled {

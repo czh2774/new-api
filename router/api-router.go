@@ -1,6 +1,7 @@
 package router
 
 import (
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/middleware"
 
@@ -192,6 +193,7 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.GET(common.IsolatedRoute().InspectionPath, controller.GetIsolatedRetryOptions)
 			optionRoute.GET("/cas/:key", controller.GetOptionCASSnapshot)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.PATCH("/", controller.UpdateOptionCAS)

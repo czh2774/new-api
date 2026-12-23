@@ -286,6 +286,9 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	if common.IsolatedRoute().Alias == "" {
+		return errors.New("invalid or missing isolated relay policy")
+	}
 
 	logger.SetupLogger()
 

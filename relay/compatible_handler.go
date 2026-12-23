@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/samber/lo"
+	"github.com/tidwall/sjson"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,6 +77,28 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	adaptor.Init(info)
 
 	passThroughGlobal := model_setting.GetGlobalSettings().PassThroughRequestEnabled
+	policy := common.IsolatedRoute()
+	isolated := info.OriginModelName == policy.Alias
+	if !isolated && (info.UpstreamModelName == policy.Upstream || info.UpstreamModelName == policy.Alias ||
+		info.UsingGroup == policy.Group || c.GetString("channel_name") == policy.Channel) {
+		return types.NewErrorWithStatusCode(fmt.Errorf("invalid isolated route"), types.ErrorCodeInvalidRequest, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	if isolated {
+		var mapping map[string]string
+		raw := common.GetContextKeyString(c, constant.ContextKeyChannelModelMapping)
+		if common.DecodeStrictJSONObject(strings.NewReader(raw), &mapping, 4096) != nil || len(mapping) != 1 || mapping[policy.Alias] != policy.Upstream {
+			return types.NewErrorWithStatusCode(fmt.Errorf("invalid isolated mapping"), types.ErrorCodeInvalidRequest, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+		}
+	}
+	if isolated && (info.ChannelType != constant.ChannelTypeOpenAI || info.ChannelBaseUrl != policy.BaseURL ||
+		c.GetString("channel_name") != policy.Channel || !info.IsModelMapped || info.ChannelIsMultiKey ||
+		info.UsingGroup != policy.Group || !lo.FromPtrOr(request.Stream, false) || !includeUsage ||
+		passThroughGlobal || info.ChannelSetting.PassThroughBodyEnabled || info.ChannelSetting.ForceFormat ||
+		info.ChannelSetting.ThinkingToContent || len(info.ParamOverride) > 0 || len(info.HeadersOverride) > 0 || info.ChannelSetting.Proxy != "" || info.ChannelSetting.SystemPrompt != "" ||
+		info.UpstreamModelName != policy.Upstream || len(request.ExtraBody) != 0 || len(request.Debug) != 0 ||
+		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName)) {
+		return types.NewErrorWithStatusCode(fmt.Errorf("invalid isolated channel"), types.ErrorCodeInvalidRequest, http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
 	if info.RelayMode == relayconstant.RelayModeChatCompletions &&
 		!passThroughGlobal &&
 		!info.ChannelSetting.PassThroughBodyEnabled &&
@@ -178,7 +201,14 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			}
 		}
 
-		logger.LogDebug(c, "text request body: %s", jsonData)
+		if isolated {
+			jsonData, err = sjson.SetBytes(jsonData, "provider", map[string]bool{"allow_fallbacks": false})
+			if err != nil {
+				return types.NewError(fmt.Errorf("isolated routing failed"), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			}
+		} else {
+			logger.LogDebug(c, "text request body: %s", jsonData)
+		}
 
 		body, size, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
@@ -201,6 +231,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
+		if isolated && httpResp.StatusCode == http.StatusOK && !strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream") {
+			service.CloseResponseBodyGracefully(httpResp)
+			return types.NewOpenAIError(fmt.Errorf("isolated stream required"), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
 		if httpResp.StatusCode != http.StatusOK {
 			newApiErr := service.RelayErrorHandlerWithGin(c, httpResp, false)
 			// reset status code 重置状态码

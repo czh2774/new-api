@@ -50,6 +50,7 @@ func UpdateChatCompletionModelRetryTimes(value string) error {
 // global threshold for switching auto groups. A model override changes only the
 // ceiling, not the routing policy within and between native groups.
 type RelayRetryBudget struct {
+	Explicit             bool
 	AdditionalAttempts   int
 	GroupSwitchThreshold int
 }
@@ -62,10 +63,16 @@ func snapshotRelayRetryBudget(method, route, originalModel string, ordinaryOpenA
 		if snapshot := chatCompletionModelRetries.Load(); snapshot != nil {
 			if count, ok := snapshot.(map[string]int)[originalModel]; ok {
 				budget.AdditionalAttempts = count
+				budget.Explicit = true
 			}
 		}
 	}
 	return budget
+}
+
+// IsolatedRetrySnapshot reads the exact immutable policy used by admission.
+func IsolatedRetrySnapshot() RelayRetryBudget {
+	return snapshotRelayRetryBudget(http.MethodPost, "/v1/chat/completions", common.IsolatedRoute().Alias, true)
 }
 
 // SnapshotRelayRetryBudget captures the global fallback and model override under

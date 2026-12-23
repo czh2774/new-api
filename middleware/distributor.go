@@ -40,6 +40,23 @@ func Distribute() func(c *gin.Context) {
 			return
 		}
 		retryBudget := operation_setting.AdmitRelayRetryBudget(c, modelRequest.Model, true)
+		policy := common.IsolatedRoute()
+		if modelRequest.Model == policy.Alias || modelRequest.Model == policy.Upstream ||
+			common.GetContextKeyString(c, constant.ContextKeyTokenGroup) == policy.Group ||
+			common.GetContextKeyString(c, constant.ContextKeyUsingGroup) == policy.Group {
+			limits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+			if ok || common.DebugEnabled || modelRequest.Model != policy.Alias ||
+				c.Request.Method != http.MethodPost || c.FullPath() != "/v1/chat/completions" ||
+				common.GetContextKeyString(c, constant.ContextKeyTokenGroup) != policy.Group ||
+				common.GetContextKeyString(c, constant.ContextKeyUsingGroup) != policy.Group ||
+				common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry) ||
+				!common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled) ||
+				len(limits) != 1 || !limits[policy.Alias] ||
+				!retryBudget.Explicit || retryBudget.AdditionalAttempts != 0 {
+				abortWithOpenAiMessage(c, http.StatusForbidden, "isolated route unavailable")
+				return
+			}
+		}
 		if ok {
 			id, err := strconv.Atoi(channelId.(string))
 			if err != nil {
@@ -162,6 +179,15 @@ func Distribute() func(c *gin.Context) {
 					}
 				}
 			}
+		}
+		if modelRequest.Model == policy.Alias {
+			if channel == nil || channel.Name != policy.Channel || channel.Group != policy.Group || channel.Models != policy.Alias || channel.Type != constant.ChannelTypeOpenAI || channel.ChannelInfo.IsMultiKey {
+				abortWithOpenAiMessage(c, http.StatusForbidden, "invalid isolated channel")
+				return
+			}
+		} else if channel != nil && channel.Name == policy.Channel {
+			abortWithOpenAiMessage(c, http.StatusForbidden, "isolated channel")
+			return
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)

@@ -507,6 +507,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		client = service.GetHttpClient()
 	}
 
+	isolated := info.OriginModelName == common2.IsolatedRoute().Alias
+	if isolated {
+		if attempt != 1 || req.Method != http.MethodPost || req.URL.String() != common2.IsolatedRoute().BaseURL+"/v1/chat/completions" ||
+			req.Header.Values("Idempotency-Key") != nil || req.Header.Values("X-Idempotency-Key") != nil {
+			return nil, errors.New("invalid isolated destination or repeat submission")
+		}
+		// Keep the shared transport and timeout, but never follow a redirect
+		// or make the isolated POST eligible for replay.
+		client = &http.Client{Transport: client.Transport, Timeout: client.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req.GetBody = nil
+	}
 	upstreamStart := time.Now()
 	var gwPreMs float64
 	hasGwPre := false
@@ -610,6 +621,9 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 	if err != nil {
+		if isolated {
+			err = errors.New("isolated transport failed")
+		}
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
@@ -622,7 +636,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 	if c != nil {
 		c.Set(common2.UpstreamStatusCodeKey, resp.StatusCode)
-		if upID := service.ExtractUpstreamRequestID(resp.Header); upID != "" {
+		if upID := service.ExtractUpstreamRequestID(resp.Header); !isolated && upID != "" {
 			c.Set(common2.UpstreamRequestIdKey, upID)
 		}
 	}

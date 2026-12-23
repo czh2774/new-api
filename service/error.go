@@ -89,6 +89,10 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 }
 
 func RelayErrorHandlerWithGin(c *gin.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
+	if c != nil && c.GetString("original_model") == common.IsolatedRoute().Alias {
+		CloseResponseBodyGracefully(resp)
+		return types.NewOpenAIError(errors.New("isolated upstream rejected request"), types.ErrorCodeBadResponseStatusCode, resp.StatusCode, types.ErrOptionWithSkipRetry())
+	}
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
